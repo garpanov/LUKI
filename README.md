@@ -2,12 +2,14 @@
 
 # LUKI
 
-### A web service for tracking and understanding a crypto portfolio.
+### Crypto portfolio tracking and automated Spot Grid trading in one web app
 
-LUKI brings a Binance portfolio, its history, and the most important numbers
-into one simple dashboard. I built the project from the first product idea to a
-working full-stack service with its own backend, frontend, background workers,
-database, and deployment infrastructure.
+LUKI is a full-stack service I built for working with a Binance Spot account.
+It shows the current portfolio and its history, runs a configurable grid
+strategy, keeps a detailed record of every order, and gives an operator the
+tools needed to control a closed beta.
+
+[Live application](https://app.garpanov.tech) · Source code is kept in private repositories
 
 [![Python 3.13](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
@@ -16,180 +18,179 @@ database, and deployment infrastructure.
 [![Redis](https://img.shields.io/badge/Redis-DC382D?logo=redis&logoColor=white)](https://redis.io/)
 [![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white)](https://www.docker.com/)
 [![GitHub Actions](https://img.shields.io/badge/CI%2FCD-GitHub_Actions-2088FF?logo=githubactions&logoColor=white)](https://github.com/features/actions)
-[![Cloudflare](https://img.shields.io/badge/Cloudflare-F38020?logo=cloudflare&logoColor=white)](https://www.cloudflare.com/)
+[![Prometheus](https://img.shields.io/badge/Prometheus-E6522C?logo=prometheus&logoColor=white)](https://prometheus.io/)
+[![Grafana](https://img.shields.io/badge/Grafana-F46800?logo=grafana&logoColor=white)](https://grafana.com/)
 [![Binance](https://img.shields.io/badge/Binance-Spot-F0B90B?logo=binance&logoColor=black)](https://www.binance.com/)
 
 </div>
 
----
+## What is already working
 
-## Why I built it
+### Portfolio
 
-I wanted to make a product where a user does not have to jump between an
-exchange, spreadsheets, and separate dashboards just to understand what is
-happening with their portfolio.
+- Google OAuth login with server-side sessions and session revocation.
+- A Binance Spot connection with encrypted API credentials.
+- Current wallet value, asset balances, and daily portfolio change.
+- Daily snapshots with week, month, six-month, and one-year history.
+- Grid profit charts and paginated trade history.
 
-LUKI started as a simple portfolio dashboard, but later grew into a complete
-service. It can securely connect to Binance, collect account data, save daily
-snapshots, and show how the value of a portfolio changes over time. The goal is
-to keep everything clear without overwhelming the user with exchange data.
+### Spot Grid trading
 
-## What it can do
+- BTC, ETH, SOL, and BNB pairs quoted in USDT or USDC.
+- Manual price steps or an automatic step calculated for every new lot.
+- Fixed lot sizes and a user-defined limit for open positions.
+- A separate worker that reads Binance `bookTicker` data over WebSocket.
+- Market buys and take-profit sells with fill and commission accounting.
+- Accumulation and later sale of small remainders that cannot be included in a
+  normal market order.
+- Stop, edit, and restart flows without losing the trading history.
 
-| Feature | What it does |
-|---|---|
-| Google sign-in | Lets users create an account and sign in through Google OAuth. |
-| Binance connection | Connects an exchange account through API credentials encrypted before storage. |
-| Portfolio dashboard | Shows the current portfolio value, balances, allocation, and daily changes. |
-| Portfolio history | Saves daily snapshots and displays performance for different time periods. |
-| Asset overview | Keeps balances and allocation for supported assets in one place. |
-| Account management | Lets users review active sessions and disconnect their exchange account. |
-| Background updates | Collects portfolio snapshots without requiring the user to keep the page open. |
-| CI/CD | Validates the frontend, backend, containers, and infrastructure through separate GitHub Actions workflows. |
-| Secure deployment | Runs behind Cloudflare and Nginx with HTTPS, isolated services, automated backups, and versioned releases. |
+### Operations
 
-## How it works
+- An admin panel for reviewing strategy applications and inspecting users.
+- Approval, rejection, and reset actions with an audit trail.
+- Prometheus metrics for the API and the grid worker.
+- Grafana dashboards for request rate, error rate, latency, worker heartbeat,
+  market stream status, and active subscriptions.
+- Separate CI pipelines for the backend, frontend, and infrastructure.
+- Versioned production deployments, health checks, rollback, and encrypted
+  off-server backups.
 
-```mermaid
-flowchart LR
-    U["User"] --> C["Cloudflare"]
-    C --> N["Nginx"]
-    N --> F["Next.js frontend"]
-    N --> A["FastAPI backend"]
-    A --> P[("PostgreSQL")]
-    A --> R[("Redis")]
-    A --> B["Binance API"]
-    S["Portfolio snapshot worker"] --> B
-    S --> P
-```
+## The part I spent the most time on
 
-The frontend is responsible for the user experience: authentication, portfolio
-charts, exchange connection, profile settings, and account sessions.
+Placing an order is easy when everything works. The harder part is knowing what
+happened when Binance times out, the worker restarts, or a response is lost.
 
-The backend keeps the business rules. It validates every request, works with the
-database, encrypts exchange credentials, communicates with Binance, and makes
-sure one user can never access another user's data.
+Before LUKI sends an order, it saves an execution intent in PostgreSQL and gives
+the exchange order a deterministic client ID. A timeout is stored as an unknown
+result, not treated as a failed order. The worker then asks Binance for that
+exact client ID and reconciles the local state. This prevents a blind retry from
+creating a second order.
 
-The portfolio worker runs separately from the web application. It collects a
-fresh account snapshot, stores it in PostgreSQL, and makes the history available
-to the dashboard. If the process restarts, it can continue without losing the
-already collected data or creating duplicate snapshots for the same day.
+The same execution path handles normal processing and recovery after a restart.
+Database constraints and row locks protect the main state transitions, while
+the order, fills, fees, and realized result stay available for audit.
 
-## Security
+## Checks before an order
 
-Security is a big part of this project because it works with exchange accounts
-and financial data.
+The worker takes a fresh order book snapshot immediately before execution. It
+rejects or postpones the order when:
 
-- Binance credentials are encrypted before they are stored.
-- Secrets are never returned by the API or written to application logs.
-- Withdrawal access is not required.
-- Sessions use secure HTTP-only cookies.
-- Every user-owned database query includes an ownership check.
-- Financial values use `Decimal` instead of floating-point arithmetic.
-- The database keeps an audit trail of important account actions.
-- PostgreSQL and Redis are not exposed directly to the internet.
+- the price signal is stale;
+- the market moved back across the grid boundary;
+- the spread is too wide;
+- top-of-book liquidity is too low;
+- the step does not cover fees, estimated slippage, and the minimum profit
+  buffer;
+- the Spot balance is insufficient;
+- the API key has unsafe permissions;
+- the required BNB fee reserve is unavailable;
+- the global trading switch is off.
+
+Financial calculations use `Decimal`, and monetary columns use PostgreSQL
+`NUMERIC`. Exchange values are returned to the frontend as decimal strings, so
+JavaScript does not silently change their precision.
 
 ## Architecture
 
-The project is split into three parts:
+```mermaid
+flowchart LR
+    U[User] --> C[Cloudflare]
+    C --> N[Nginx]
+    N --> F[Next.js]
+    N --> A[FastAPI]
+    A --> P[(PostgreSQL)]
+    A --> R[(Redis)]
+    A --> B[Binance REST API]
+    W[Grid worker] --> P
+    W --> R
+    W --> B
+    B -->|bookTicker WebSocket| W
+    S[Snapshot worker] --> B
+    S --> P
+    A --> M[Prometheus]
+    W --> M
+    M --> G[Grafana]
+```
+
+The application is split into three private repositories:
 
 ```text
 LUKI
-├── frontend       Next.js, React, TypeScript, Tailwind CSS, Recharts
-├── backend        FastAPI, SQLAlchemy, Alembic, PostgreSQL, Redis
-└── infrastructure Docker Compose, GitHub Actions, Cloudflare, Nginx, backups
+├── frontend        Next.js, React, TypeScript, Tailwind CSS, Recharts
+├── backend         FastAPI, SQLAlchemy, Alembic, PostgreSQL, Redis
+└── infrastructure  Docker Compose, Nginx, CI/CD, monitoring, backups
 ```
 
-On the backend I keep a clear dependency direction:
+The backend follows one dependency direction:
 
 ```text
 API -> service -> repository -> database
 ```
 
-API routes handle HTTP and authorization. Services contain business rules.
-Repositories are responsible for database queries. Background workers reuse the
-same service layer, so portfolio updates follow the same rules as normal API
-requests.
+Routes deal with HTTP and authorization. Services own the business rules.
+Repositories contain database queries. Workers use the same models and
+persistence layer, so trading state stays in one place.
 
-## CI/CD and deployment
+PostgreSQL is the source of truth for users, subscriptions, trading state,
+orders, fills, portfolio snapshots, and audit events. Redis is used for
+sessions, short-lived portfolio caching, distributed API limits, and a shared
+Binance request-weight limiter.
 
-The project has separate GitHub Actions pipelines for the frontend, backend,
-and infrastructure.
+## Security decisions
 
-- Frontend CI runs linting, TypeScript checks, a production build, and a Docker
-  image build.
-- Backend CI runs the Python checks, validates the Alembic migration graph, and
-  builds the production container.
-- Infrastructure CI validates Docker Compose files, Nginx configuration,
-  deployment scripts, and checks that secret files are not tracked by Git.
+- Binance secrets are encrypted with authenticated encryption before storage.
+- The encryption key lives outside the repository and is mounted read-only in
+  production.
+- API keys with withdrawals, transfers, margin, futures, or options enabled are
+  rejected.
+- Secrets are not returned by the API and are kept out of logs and admin pages.
+- Sessions use secure HTTP-only cookies. OAuth uses state, PKCE, and trusted
+  redirect validation.
+- User-owned queries are scoped by the authenticated user ID.
+- Admin permissions cannot be granted through a public endpoint.
+- PostgreSQL, Redis, Prometheus, Grafana, and worker metrics have no public
+  ports.
+- API and Binance request limits are shared between processes through Redis and
+  fail closed if the limiter is unavailable.
 
-Production deployment is started from a protected GitHub Actions environment
-with explicit backend and frontend versions. The workflow connects to the
-server through a restricted SSH command that can only start a deployment. The
-server then builds or reuses versioned Docker images, applies database
-migrations, starts the services, waits for their health checks, and verifies the
-public HTTPS page.
+## Production and delivery
 
-If something fails during the release, the deployment script restores the
-previous application versions. Deployments are also locked so two releases
-cannot change the server at the same time.
+Backend CI runs more than 250 tests, checks Python syntax and the Alembic graph,
+then builds the production image. Frontend CI runs ESLint, TypeScript checks, a
+production Next.js build, and a container build. Infrastructure CI validates
+Compose, Prometheus, both Nginx configurations, deployment scripts, and the
+restricted SSH command used by GitHub Actions.
 
-Cloudflare manages the public DNS and proxies traffic to Nginx. Nginx routes
-frontend requests to Next.js and API requests to FastAPI. Let's Encrypt
-certificates are renewed automatically, and the Nginx configuration is
-validated before every reload.
+A release names explicit backend and frontend versions. The server checks that
+both tags belong to `main`, builds or reuses versioned images, applies database
+migrations, waits for every service health check, and verifies the public HTTPS
+page. A deployment lock prevents two releases from changing the server at the
+same time. If the application does not become healthy, the script restores the
+previous code, image versions, and environment configuration.
+
+Production backups contain a validated PostgreSQL dump, the encrypted-credential
+key, release metadata, and the production configuration. Restic encrypts the
+payload before it is stored off-server. Backup jobs and deployments share a
+lock, so they cannot change the same data at the same time.
 
 ## Tech stack
 
-### Frontend
+| Area | Tools |
+|---|---|
+| Frontend | Next.js 16, React 19, TypeScript, Tailwind CSS, TanStack Query, React Hook Form, Zod, Recharts, next-intl |
+| Backend | Python 3.13, FastAPI, Pydantic, async SQLAlchemy, Alembic, PostgreSQL, Redis |
+| Exchange | Binance Spot REST API and public WebSocket market data |
+| Infrastructure | Docker Compose, Nginx, Cloudflare, Let's Encrypt, GitHub Actions |
+| Observability | Prometheus, Grafana, structured logs, request IDs, liveness and readiness checks |
+| Backups | PostgreSQL custom dumps, Restic, S3-compatible off-server storage, systemd timers |
 
-- Next.js 16 and React 19
-- TypeScript
-- Tailwind CSS
-- TanStack Query
-- React Hook Form and Zod
-- Recharts
+## What I built myself
 
-### Backend
+I took LUKI from the first database model to a deployed service. My work covers
+the product flow, UI, API, data model, Binance integration, trading worker,
+recovery logic, security checks, tests, monitoring, backups, and deployment.
 
-- Python 3.13
-- FastAPI
-- Pydantic
-- async SQLAlchemy
-- Alembic migrations
-- PostgreSQL
-- Redis
-- Binance REST API
-
-### Infrastructure
-
-- Docker and Docker Compose
-- GitHub Actions CI/CD
-- Cloudflare DNS and proxy
-- Nginx
-- Let's Encrypt certificates
-- Health checks and background workers
-- Automated PostgreSQL backups and retention
-- Versioned deployments with rollback support
-
-## What I worked on
-
-I built the whole project myself: product logic, database structure, API,
-interface, exchange integration, background workers, security rules, and server
-infrastructure.
-
-One of the most interesting parts was making portfolio history reliable. The
-service has to collect balances regularly, work within Binance API limits, avoid
-duplicate daily snapshots, and continue normally after a process restart. I
-designed this flow so that PostgreSQL remains the single source of truth and the
-dashboard always receives a consistent result.
-
-I also spent a lot of time keeping the interface simple. A user sees the things
-that matter — portfolio value, asset allocation, daily changes, and history —
-while the more complicated synchronization stays on the server.
-
-## About this repository
-
-This is a public overview of LUKI created for my portfolio. The application
-source code and deployment configuration are kept in private repositories.
-
+The source is private because the project contains the full trading and
+operations implementation. This repository is the technical overview I use to
+show the decisions behind it.
